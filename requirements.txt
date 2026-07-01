@@ -1,0 +1,20 @@
+# redrob-ranker dependencies
+# Designed to be minimal -- Layer 1/3 are pure stdlib.
+# Layer 2 (precompute) uses only stdlib + optional sentence-transformers
+# for an optional embedding-based reranking pass (commented out by default
+# since the structured scoring already performs well and the timed step
+# is CPU/no-network anyway).
+
+# Core (required)
+# Python 3.9+ standard library covers everything in Layer 1, 2, 3.
+# No external packages required for the baseline structured ranker.
+
+# Optional: embedding-based semantic similarity for Layer 2 enrichment
+# Uncomment only if you want to add a sentence-transformer pass in precompute.py.
+# Must be run BEFORE the timed step (precompute.py is not time-constrained).
+# sentence-transformers>=2.6.0
+# torch>=2.0.0
+# transformers>=4.38.0
+
+# Validation (already in the bundle)
+# validate_submission.py uses only stdlib (csv, re, sys, pathlib)
