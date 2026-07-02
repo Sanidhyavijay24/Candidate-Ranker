@@ -2,36 +2,14 @@
 company_taxonomy.py
 
 Built directly from the exhaustive 63-company list found via calibration_scan_v2
-against the real 100K candidate pool. The company pool is small and fixed (not
-100K unique employers), and falls into five clean frequency bands -- almost
-certainly the dataset's primary mechanism for encoding ground-truth relevance:
+against the real 100K candidate pool. Five clean frequency bands that map directly
+to expected real-world relevance.
 
-  noise_pool (~7,300-7,600 each, ~81% of pool combined):
-    3 real consulting/IT-services firms (Infosys, Wipro, TCS) +
-    8 fictional placeholder companies (Wayne Enterprises, Initech, Pied Piper,
-    Globex Inc, Acme Corp, Dunder Mifflin, Hooli, Stark Industries)
-
-  mid_pool (~1,150-1,290 each, ~14.7%):
-    5 real product companies (Swiggy, CRED, Razorpay, Zomato, Flipkart) +
-    7 more consulting firms (Accenture, Capgemini, HCL, Mindtree, Cognizant,
-    Tech Mahindra, Mphasis)
-
-  indian_tech_pool (~130-190 each, ~2.2%):
-    15 real Indian consumer-tech/SaaS companies (Paytm, PhonePe, Zoho, etc.)
-
-  ai_native_pool (~20-42 each, ~0.46%):
-    15 real AI-native startups (Sarvam AI, Krutrim, Haptik, Wysa, Mad Street
-    Den, etc.) -- the companies where genuine production ML/retrieval work is
-    most credible, given how rare and specifically AI-focused they are.
-
-  global_bigtech_pool (1-7 each, ~0.04%):
-    10 real global big-tech companies (Google, Meta, Amazon, etc.) -- high
-    technical bar, but the JD explicitly cautions against "pure research"
-    backgrounds without production deployment, so this is NOT an automatic
-    bonus -- it's a flag for extra scrutiny at the Layer 2 deep-read stage.
-
-For fictional companies, the company name itself carries no real-world
-signal -- fall back to the per-role `industry` field instead.
+Changes in v2:
+- Added industry_bonus_for_fictional(): the 59.7% fictional-company pool is not
+  uniformly uninformative. A fictional company in "Machine Learning" or "Search"
+  industry carries real signal that gets completely lost if we treat all fictional
+  companies as neutral. This function extracts that signal.
 """
 
 CONSULTING_COMPANIES = {
@@ -65,24 +43,26 @@ GLOBAL_BIGTECH_COMPANIES = {
     "linkedin", "apple", "adobe", "uber",
 }
 
-# Relevance weight used in Layer 1's cheap scoring. Higher = stronger prior
-# that real, relevant production ML/retrieval work happened here.
-# Consulting is negative because the JD explicitly disqualifies consulting-
-# only careers; fictional is neutral (defer to the industry field instead).
 COMPANY_WEIGHTS = {
-    "consulting": -1.0,
-    "fictional": 0.0,
-    "product_mainstream": 1.0,
-    "indian_tech": 1.0,
-    "ai_native": 2.5,
-    "global_bigtech": 1.5,  # high bar, but flagged for scrutiny, not pure bonus
-    "other": 0.5,  # unrecognized company name -- treat as mildly informative, neutral-positive
+    "consulting":          -1.0,
+    "fictional":            0.0,
+    "product_mainstream":   1.0,
+    "indian_tech":          1.0,
+    "ai_native":            2.5,
+    "global_bigtech":       1.5,
+    "other":                0.5,
+}
+
+# Industries that suggest real ML/retrieval work, used to give fictional
+# companies a non-zero signal when their industry tag is informative.
+_ML_AI_INDUSTRIES = {
+    "machine learning", "artificial intelligence", "information retrieval",
+    "search", "recommendation systems", "natural language processing",
+    "deep learning", "data science", "ai", "nlp",
 }
 
 
 def classify_company(name):
-    """Returns one of: consulting, fictional, product_mainstream,
-    indian_tech, ai_native, global_bigtech, other."""
     n = (name or "").lower().strip()
     if n in CONSULTING_COMPANIES:
         return "consulting"
@@ -103,25 +83,47 @@ def company_weight(name):
     return COMPANY_WEIGHTS[classify_company(name)]
 
 
+def industry_bonus_for_fictional(career_history_entry):
+    """Returns a 0-5 point bonus for fictional-company roles whose industry
+    tag indicates genuine ML/AI work. Used in Layer 2's company score to
+    avoid treating every fictional-company role as equally uninformative.
+    The bonus brings the effective score up to indian_tech tier (5+5=10 vs 12).
+    """
+    industry = (career_history_entry.get("industry") or "").lower()
+    if any(kw in industry for kw in _ML_AI_INDUSTRIES):
+        return 5.0
+    return 0.0
+
+
 def best_company_tier_in_history(career_history):
-    """Returns the single highest-weight company classification found
-    anywhere across a candidate's full career history (not just current),
-    since the JD explicitly says prior product-company experience counts
-    even if the candidate is currently at a consulting firm."""
+    """Returns the highest-weight company classification found anywhere in
+    the candidate's full career history, plus the best company name and its
+    associated industry bonus (for fictional companies)."""
     best_cat, best_w = "other", float("-inf")
+    best_name = ""
+    best_industry_bonus = 0.0
+    best_tenure_months = 0
+
     for h in career_history:
         cat = classify_company(h.get("company", ""))
         w = COMPANY_WEIGHTS[cat]
-        if w > best_w:
-            best_cat, best_w = cat, w
-    return best_cat, best_w
+        ind_bonus = industry_bonus_for_fictional(h) if cat == "fictional" else 0.0
+
+        # Effective weight includes industry bonus for fictional companies
+        eff_w = w + (ind_bonus / 10.0)  # normalised so bonus doesn't dominate
+
+        if eff_w > best_w:
+            best_cat, best_w = cat, eff_w
+            best_name = h.get("company", "")
+            best_industry_bonus = ind_bonus
+            best_tenure_months = h.get("duration_months", 0)
+
+    return best_cat, best_w, best_name, best_tenure_months, best_industry_bonus
 
 
 def is_consulting_only_career(career_history):
     """True only if EVERY employer in the candidate's full history is a
-    real consulting/IT-services firm -- matches the JD's exact phrasing:
-    'people who have only worked at consulting firms... in their entire
-    career.' Currently-at-consulting-but-has-prior-product-experience is
-    explicitly fine per the JD and is NOT flagged by this check."""
+    real consulting/IT-services firm. Currently-at-consulting-but-has-prior-
+    product-experience is explicitly fine per the JD and NOT flagged here."""
     cats = [classify_company(h.get("company", "")) for h in career_history]
     return len(cats) > 0 and all(c == "consulting" for c in cats)

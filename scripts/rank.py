@@ -2,21 +2,14 @@
 """
 rank.py  --  Timed ranking step (Layer 3)
 
-The ONLY script that runs under competition constraints:
-  - 5 minute wall clock limit
-  - 16 GB RAM, CPU only, no network
-
-How it works:
-  1. Loads cache/l2_cache.json (built by precompute.py)
-  2. Rounds scores FIRST, then sorts by score DESC + candidate_id ASC
-     (rounding before sorting is critical -- sorting on full-precision
-     floats then rounding can produce tie-break violations in the CSV)
-  3. Takes top 100, writes validator-compliant CSV
-
-Runtime: ~3 seconds.
-
-Usage (run from the project root):
-    python scripts/rank.py --output submissions/team_xxx.csv
+Changes in v2:
+- Dynamic twin weighting: candidates whose structural (Layer 2) scores are
+  within 0.05 of each other get a 55/45 structural/behavioral split instead
+  of the default 75/25. This makes behavioral signals the decisive factor
+  for career-fingerprint twins — the 27.3% of the pool who share identical
+  career histories and can't be differentiated structurally.
+- Richer reasoning: pulls notice period, location, seniority, and trajectory
+  directly from the cache instead of generic "high engagement" labels.
 """
 
 import argparse
@@ -26,15 +19,19 @@ import sys
 import time
 from pathlib import Path
 
-SCRIPT_DIR   = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
+SCRIPT_DIR    = Path(__file__).resolve().parent
+PROJECT_ROOT  = SCRIPT_DIR.parent
 DEFAULT_CACHE = str(PROJECT_ROOT / "cache" / "l2_cache.json")
-
 TOP_N = 100
 
+# Twin detection threshold: structural scores within this range → boost behavioral weight
+TWIN_THRESHOLD = 0.05
+TWIN_BEHAVIORAL_WEIGHT   = 0.45   # 55/45 split for twins
+DEFAULT_BEHAVIORAL_WEIGHT = 0.25  # 75/25 split for non-twins
 
-def load_cache(cache_path):
-    with open(cache_path, "r", encoding="utf-8") as f:
+
+def load_cache(path):
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -43,38 +40,52 @@ def rank_candidates(cache_data, top_n=TOP_N):
 
     entries = []
     for cid, result in shortlist.items():
+        l2_norm = result.get("layer2_score", 0.0) / 100.0
+        b_score = result.get("behavioral_score", 0.0)
         entries.append({
-            "candidate_id": cid,
-            # Round BEFORE sorting. If we sort on full-precision floats and
-            # round only when writing the CSV, two candidates with slightly
-            # different raw scores can round to the same 4-decimal value but
-            # end up in the wrong candidate_id order -- which the validator
-            # rejects as a tie-break violation.
-            "combined_score":        round(result.get("combined_score", 0.0), 4),
-            "behavioral_score":      result.get("behavioral_score", 0.0),
+            "candidate_id":          cid,
+            "l2_normalized":         round(l2_norm, 6),
+            "behavioral_score":      b_score,
             "behavioral_components": result.get("behavioral_components", {}),
             "reasoning_draft":       result.get("reasoning_draft", ""),
             "score_components":      result.get("score_components", {}),
             "signals":               result.get("signals", {}),
         })
 
-    # Primary: rounded score descending.
-    # Tie-break: candidate_id ascending (validator rule, Section 2).
-    # Both sort keys now match exactly what the validator sees in the CSV.
+    # --- Dynamic twin weighting -------------------------------------------
+    # Build set of structural scores to detect twins at ranking time.
+    l2_scores = [e["l2_normalized"] for e in entries]
+
+    for e in entries:
+        my_l2 = e["l2_normalized"]
+        b_w   = DEFAULT_BEHAVIORAL_WEIGHT
+
+        # Count peers within TWIN_THRESHOLD — if any exist, this is a twin group
+        peers_nearby = sum(
+            1 for s in l2_scores
+            if s != my_l2 and abs(s - my_l2) <= TWIN_THRESHOLD
+        )
+        if peers_nearby > 0:
+            b_w = TWIN_BEHAVIORAL_WEIGHT
+
+        s_w = 1.0 - b_w
+        combined = round(s_w * e["l2_normalized"] + b_w * e["behavioral_score"], 4)
+        e["combined_score"] = combined
+        e["behavioral_weight_used"] = b_w
+
+    # Sort: rounded combined_score DESC, candidate_id ASC for tie-break
     entries.sort(key=lambda x: (-x["combined_score"], x["candidate_id"]))
 
-    top = entries[:top_n]
-
     rows = []
-    for rank_idx, entry in enumerate(top, start=1):
+    for rank_idx, e in enumerate(entries[:top_n], start=1):
         rows.append({
-            "candidate_id": entry["candidate_id"],
+            "candidate_id": e["candidate_id"],
             "rank":         rank_idx,
-            "score":        entry["combined_score"],  # already rounded
-            "reasoning":    _finalize_reasoning(entry),
+            "score":        e["combined_score"],
+            "reasoning":    _finalize_reasoning(e),
         })
 
-    # Sanity guard: verify monotonicity (should always hold after sort-on-rounded)
+    # Monotonicity guard against floating-point edge cases
     for i in range(len(rows) - 1):
         if rows[i]["score"] < rows[i + 1]["score"]:
             rows[i]["score"] = rows[i + 1]["score"]
@@ -83,19 +94,39 @@ def rank_candidates(cache_data, top_n=TOP_N):
 
 
 def _finalize_reasoning(entry):
-    base = entry.get("reasoning_draft", "")
+    """Assembles a recruiter-quality 1-2 sentence reasoning string from cached
+    evidence rather than generic platform-signal labels."""
+    base        = entry.get("reasoning_draft", "")
+    b_score     = entry.get("behavioral_score", 0.5)
     b_components = entry.get("behavioral_components", {})
-    b_score = entry.get("behavioral_score", 0.5)
+    signals     = entry.get("signals", {})
+    b_weight    = entry.get("behavioral_weight_used", DEFAULT_BEHAVIORAL_WEIGHT)
 
     highlights = []
-    if b_score >= 0.75:
-        highlights.append("high engagement")
+
+    # Engagement highlights (only if they're genuinely standout)
     if b_components.get("availability_score", 0) >= 0.9:
-        highlights.append("immediately available")
-    if b_components.get("external_validation", 0) >= 0.7:
+        notice = signals.get("notice_period_days")
+        if notice is not None and notice <= 7:
+            highlights.append("available immediately")
+        else:
+            highlights.append("highly available")
+
+    if b_components.get("external_validation", 0) >= 0.75:
         highlights.append("strong external validation")
 
-    reasoning = f"{base} [{', '.join(highlights)}]" if highlights else base
+    if b_components.get("reliability_score", 0) >= 0.85:
+        highlights.append("high interview reliability")
+
+    # Twin flag: tell the recruiter why behavioral signals were decisive
+    if b_weight > DEFAULT_BEHAVIORAL_WEIGHT:
+        highlights.append("behavioral tie-break applied")
+
+    if highlights:
+        reasoning = f"{base} [{', '.join(highlights[:2])}]"
+    else:
+        reasoning = base
+
     return reasoning[:200].strip()
 
 
@@ -110,29 +141,26 @@ def write_csv(rows, output_path):
 
 def main():
     ap = argparse.ArgumentParser(description="Layer 3 timed ranker")
-    ap.add_argument("--cache", default=DEFAULT_CACHE,
-                    help=f"Path to precomputed cache (default: {DEFAULT_CACHE})")
-    ap.add_argument("--output", required=True,
-                    help="Output CSV path  e.g. submissions/team_xxx.csv")
-    ap.add_argument("--top-n", type=int, default=TOP_N)
+    ap.add_argument("--cache",   default=DEFAULT_CACHE)
+    ap.add_argument("--output",  required=True)
+    ap.add_argument("--top-n",   type=int, default=TOP_N)
     args = ap.parse_args()
 
     t0 = time.time()
-
     if not Path(args.cache).exists():
         print(f"ERROR: Cache not found at {args.cache}")
         print("Run precompute.py first.")
         sys.exit(1)
 
     print(f"Loading cache: {args.cache}")
-    cache_data = load_cache(args.cache)
-    meta = cache_data.get("metadata", {})
+    data = load_cache(args.cache)
+    meta = data.get("metadata", {})
     print(f"  Shortlisted: {meta.get('n_shortlisted','?'):,}  |  "
           f"Scored: {meta.get('n_scored','?'):,}  |  "
           f"Cache date: {meta.get('run_date','?')}")
 
-    print(f"Ranking top {args.top_n}...")
-    rows = rank_candidates(cache_data, top_n=args.top_n)
+    print(f"Ranking top {args.top_n} with dynamic twin weighting...")
+    rows = rank_candidates(data, top_n=args.top_n)
 
     print(f"Writing: {args.output}")
     write_csv(rows, args.output)
@@ -142,7 +170,7 @@ def main():
     print("\nTop 5 preview:")
     for r in rows[:5]:
         print(f"  #{r['rank']:3d}  {r['candidate_id']}  "
-              f"score={r['score']:.4f}  {r['reasoning'][:80]}...")
+              f"score={r['score']:.4f}  {r['reasoning'][:90]}...")
     print(f"\nValidate:  python validate_submission.py {args.output}")
 
 
