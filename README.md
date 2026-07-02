@@ -1,167 +1,313 @@
 # redrob-ranker
 
-**Intelligent Candidate Discovery & Ranking** — India Runs Data & AI Challenge
+> **India Runs × Hack2Skill** — Intelligent Candidate Discovery & Ranking Challenge
+
+A three-layer candidate ranking pipeline that ranks 100,000 candidates against a Senior AI Engineer job description the way a careful recruiter would — by reading actual evidence of production ML/retrieval work, encoding the JD's explicit rubric as structured rules, applying recency-weighted scoring, and using behavioral platform signals as the primary tie-breaker for the 27.3% of candidates who share identical career histories.
 
 ---
 
-## What this is
+## Results
 
-A three-layer candidate ranking system that ranks the 100,000-candidate pool
-against the Senior AI Engineer JD the way a careful recruiter would —
-not by keyword density, but by reading actual evidence of production ML/retrieval
-work, encoding the JD's explicit scoring rubric, and using behavioral platform
-signals as the primary tie-breaker for candidates with identical career histories.
+```
+#  1  CAND_0018499  0.9362  7.2yr Senior ML Engineer; 1yr @ Google; stack: embedding, faiss, ndcg; Noida
+#  2  CAND_0046525  0.9211  6.1yr Senior ML Engineer; 4yr @ Genpact AI; stack: embedding, faiss, a/b test
+#  3  CAND_0077337  0.9140  7yr Senior AI Engineer; 3yr @ Glance; stack: embedding, pinecone, a/b test
+#  4  CAND_0055905  0.9027  8.1yr Senior AI Engineer; 8yr @ Rephrase.ai; stack: embedding, faiss, ndcg; 30d notice
+#  5  CAND_0086022  0.9020  5.3yr Senior Applied Scientist; 2yr @ Sarvam AI; stack: embedding, faiss, ndcg; 0d notice
+```
+
+All top candidates are Senior-level engineers at AI-native or global big-tech companies with all three must-haves confirmed in production.
+
+**Submission validated:** ✓ `Submission is valid.`
 
 ---
 
 ## Architecture
 
 ```
-100,000 candidates
-       │
-  ┌────▼──────────────────────────────────────────────────┐
-  │  Layer 1 — Fast Full-Pool Filter  (precompute.py)     │
-  │  Pure Python, ~60s, streams without loading all to RAM │
-  │                                                        │
-  │  Hard-excludes:                                        │
-  │   • Honeypots (~68, detected by two independent rules) │
-  │   • Consulting-only careers (never worked at a product │
-  │     company — the JD's explicit disqualifier)          │
-  │  Includes: any ML/AI-relevant title OR JD evidence     │
-  │  term in deduped career descriptions                   │
-  └────────────────┬──────────────────────────────────────┘
-                   │ ~1,083 candidates
-  ┌────────────────▼──────────────────────────────────────┐
-  │  Layer 2 — Structured Deep Scoring  (precompute.py)   │
-  │  Runs offline, not time-constrained                    │
-  │                                                        │
-  │  5 sub-scores:                                         │
-  │   • Title (0-25): core-fit vs anti-pattern titles      │
-  │   • Description evidence (0-35): must-have & nice-to-  │
-  │     have terms in deduped career_history descriptions  │
-  │   • Company tier (0-20): 5-tier taxonomy from real     │
-  │     pool analysis (ai_native > bigtech > product >     │
-  │     indian_tech > fictional/consulting)                │
-  │   • YOE fit (0-10): ideal 5-9yr window                │
-  │   • Location (0-10): Pune/Noida preferred              │
-  │                                                        │
-  │  + Behavioral pre-scoring (5 components, 0-1)         │
-  │  Combined score = 75% structural + 25% behavioral      │
-  │                                                        │
-  │  Output: cache/l2_cache.json  ← the precomputed artifact
-  └────────────────┬──────────────────────────────────────┘
-                   │ cache loaded
-  ┌────────────────▼──────────────────────────────────────┐
-  │  Layer 3 — Timed Ranker  (rank.py)                    │
-  │  Runs within 5min/16GB/CPU-only constraint            │
-  │  Runtime: ~3 seconds (just sort + CSV write)           │
-  │                                                        │
-  │  Sorts by combined_score DESC, candidate_id ASC (tie) │
-  │  Emits top 100 with evidence-grounded reasoning        │
-  └───────────────────────────────────────────────────────┘
+100,000 candidates  (candidates.jsonl)
+         │
+┌────────▼──────────────────────────────────────────────────┐
+│  Layer 1 — Fast Full-Pool Filter          ~4.6s on CPU    │
+│  precompute.py                                            │
+│                                                           │
+│  Hard-excludes:                                           │
+│   • 68 honeypots  (two independent signals, zero overlap) │
+│   • ~9,734 consulting-only careers                        │
+│                                                           │
+│  Inclusion gate — must satisfy BOTH:                      │
+│   • Core ML/AI title anywhere in career history  AND      │
+│   • ≥1 retrieval-specific evidence term           OR      │
+│   • ≥2 evidence terms without a title                     │
+│                                                           │
+│  Output: 7,751 candidates (7.75% of pool)                 │
+└────────────────────┬──────────────────────────────────────┘
+                     │
+┌────────────────────▼──────────────────────────────────────┐
+│  Layer 2 — Structured Deep Scorer         ~3.5s on CPU    │
+│  precompute.py  (offline, no time constraint)             │
+│                                                           │
+│  6-dimension structural score (0–100):                    │
+│   • Title fit          (0–25)                             │
+│   • Description evidence (0–35)  recency-weighted         │
+│   • Company tier       (0–20)    5-tier taxonomy          │
+│   • YOE fit            (0–7)                              │
+│   • Location           (0–8)                              │
+│   • Career trajectory  (0–5)     bonus                    │
+│                                                           │
+│  + Behavioral score (0–1)  from 23 platform signals       │
+│  → Cached to cache/l2_cache.json                          │
+└────────────────────┬──────────────────────────────────────┘
+                     │  cache loaded
+┌────────────────────▼──────────────────────────────────────┐
+│  Layer 3 — Timed Ranker                   3.28s total     │
+│  rank.py  (≤5min / 16GB RAM / CPU-only / no network)      │
+│                                                           │
+│  Dynamic weighting:                                       │
+│   • Default:  75% structural + 25% behavioral             │
+│   • Twins*:   55% structural + 45% behavioral             │
+│                                                           │
+│  Sort → top 100 → LeTeam.csv   (validator: ✓)            │
+│                                                           │
+│  * Candidates whose structural scores are within 0.05     │
+│    of each other — 27.3% of pool shares identical         │
+│    career fingerprints and needs behavioral tie-breaking   │
+└───────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Key design decisions (and why)
+## Key Design Decisions
 
-### 1. Encoding the JD rubric as rules, not relying on cosine similarity
-The JD reads like a pre-written scoring rubric. It explicitly names:
-- Must-haves: production embeddings, vector DB / hybrid search, eval frameworks
-- Disqualifiers: consulting-only careers, CV/speech specialists without NLP/IR,
-  pure-research backgrounds without production deployment
-- Preferred signals: notice period <30d, Pune/Noida location, active platform engagement
+### Why not cosine similarity?
 
-A generic embedding-similarity approach treats all of this as implicit. We encode
-it explicitly. Every rank is traceable to specific evidence — not a black-box score.
+Standard approaches embed the JD, embed each resume, rank by cosine similarity. This fails in three specific ways on this dataset:
 
-### 2. Five-tier company taxonomy from real data
-Calibration of the full 100K pool revealed the company list is small and fixed
-(63 distinct companies), cleanly stratified by frequency into five bands that
-map directly to expected real-world relevance. We built an exhaustive lookup
-table rather than fuzzy-matching at inference time.
+**27.3% of candidates share an identical career fingerprint** — same company names, same job titles, in the same order — making cosine similarity produce identical scores for a quarter of the ranking problem. Our pipeline detects these twins and routes them through a behavioral-dominant scoring path instead.
 
-### 3. Behavioral signals as the primary twin-breaker
-27.3% of candidates share an identical (company, title) career sequence with
-at least one other candidate (largest cluster: 105 people). For these behavioral
-twins, `redrob_signals` is the only legitimate differentiator — so it's
-engineered as a first-class component, not a cosmetic multiplier.
+**"Computer Vision Engineer" is the third most common ML-flavored title** in the pool. A generic embedding model would treat this as a positive ML signal. The JD explicitly says CV/speech/robotics specialists without NLP or IR exposure are a poor fit. We classify it as an anti-pattern and apply a penalty, not a bonus.
 
-### 4. Noise treated as noise, not signal
-Field-level inconsistencies (salary inversion: 18.9%, duplicate descriptions:
-36.0%, skill duration > YOE: 13.4%) are common background noise — confirmed by
-calibration against the full pool. None of these are used punitively. Descriptions
-are deduped before scoring to prevent the same paragraph from being triple-counted
-when recycled across multiple career_history entries.
+**The company pool is 63 names, not 100K unique employers.** 59.7% of candidates list one of 8 fictional placeholder companies. Embedding a company name like "Stark Industries" into vector space produces meaningless similarity. We built an exhaustive 5-tier lookup table from the real data distribution instead.
 
-### 5. Honeypot detection from two independent signals
-The 68 honeypots (~0.068%) are detected by two signals with zero overlap in
-the full-pool scan:
-- Signal A: ≥2 expert/advanced skills claimed with ≤2 months duration
-- Signal B: years_of_experience vs sum(career_history durations) mismatch > 2.5yr
+### Calibration before code
 
-Both signals are recomputed fresh from the data in precompute.py — the detection
-logic is auditable and not hardcoded to a static ID list.
+Two diagnostic scans against the full 100K pool were run before writing any scoring logic, confirming real noise rates (36% recycled descriptions, 19% salary inversion, 13% skill-duration overflow), the honeypot frequency (68 candidates, ~0.068%), the company pool structure (63 distinct names in 5 clean tiers), and the twin candidate rate (27.3%). Every design decision is grounded in those numbers.
 
-### 6. Pre-computation architecture (spec Section 10.3 compliant)
-Layer 1 + Layer 2 run in `precompute.py` (offline, no time constraint).
-The timed `rank.py` just loads the cache and sorts — completing in ~3 seconds.
-This is the same cost/latency tradeoff a production ranking service would make.
+### Pre-computation architecture
+
+Layers 1 and 2 run in `precompute.py` (offline, no time constraint per Submission Spec §10.3). The timed `rank.py` loads the cache and completes in **3.28 seconds** — well within the 5-minute limit. This mirrors the cost/latency tradeoff a production ranking service would make.
 
 ---
 
-## Quickstart
+## Scoring Details
+
+### Layer 2 — Structural Score (0–100)
+
+| Dimension | Max | Notes |
+|---|---|---|
+| Title fit | 25 | +20 core ML/AI title, +5 senior level, −15 CV/speech-only anti-pattern |
+| Description evidence | 35 | Recency-weighted; +5 completeness bonus if all 3 must-haves hit; +3 assessment bonus |
+| Company tier | 20 | 5-tier taxonomy; AI-native > bigtech > product > indian_tech > fictional/consulting |
+| YOE fit | 7 | Ideal window 5–9 years |
+| Location | 8 | Pune/Noida preferred; major metros acceptable |
+| Career trajectory | 5 | Seniority + company-tier progression across career history |
+
+**Must-have evidence terms** (checked in deduplicated career descriptions + skill names):
+
+| Category | Terms |
+|---|---|
+| Embeddings / retrieval | `embedding`, `sentence-transformers`, `faiss`, `openai embeddings` |
+| Vector DB / hybrid search | `pinecone`, `weaviate`, `qdrant`, `milvus`, `opensearch`, `hybrid search` |
+| Eval frameworks | `ndcg`, `mrr`, `a/b test`, `offline-online`, `offline to online` |
+
+**Recency decay** — evidence in older roles counts less:
+
+| Role age | Multiplier |
+|---|---|
+| Current role | 1.00× |
+| Ended < 2 years ago | 0.90× |
+| Ended 2–4 years ago | 0.70× |
+| Ended 4+ years ago | 0.45× |
+| Found in skills list only | 0.85× |
+
+A candidate with the full retrieval stack buried in a 2019 role scores roughly half the description points of someone doing the same work today.
+
+### Layer 3 — Dynamic Twin Weighting
+
+```
+if |structural_score_A − structural_score_B| ≤ 0.05:
+    final = 0.55 × structural + 0.45 × behavioral   # twin path
+else:
+    final = 0.75 × structural + 0.25 × behavioral   # default path
+```
+
+Behavioral score is a weighted composite of 5 components across all 23 `redrob_signals` fields. Sentinel values (`github_activity_score = −1`, `offer_acceptance_rate = −1`) are treated as missing data, not as zero.
+
+### Honeypot Detection
+
+Two independent signals with zero overlap in the full-pool scan:
+
+- **Signal A** — ≥2 skills claimed as `expert` or `advanced` with ≤2 months `duration_months`
+- **Signal B** — `years_of_experience` vs sum of `career_history` durations differs by >2.5 years
+
+Both signals are recomputed fresh from the data in `precompute.py` — not hardcoded to a static ID list.
+
+### Company Taxonomy
+
+Built from the real exhaustive 63-company list. All companies in the dataset map to exactly one of five tiers:
+
+```
+Tier          Count   Examples
+──────────────────────────────────────────────────────────
+AI-native       15    Sarvam AI, Krutrim, Haptik, Mad Street Den, Wysa
+Global big-tech 10    Google, Meta, Amazon, Microsoft, Netflix
+Product         20    Swiggy, CRED, Razorpay, Zomato, Flipkart, Paytm
+Consulting      10    Infosys, Wipro, TCS, Accenture, Cognizant
+Fictional        8    Stark Industries, Dunder Mifflin, Hooli, Pied Piper
+```
+
+For fictional companies, the per-role `industry` field is used as a fallback — a fictional company with `industry = "Machine Learning"` gets a 5-point bonus over a generic fictional company.
+
+---
+
+## Data Quality Handling
+
+| Issue | Rate | Handling |
+|---|---|---|
+| Duplicate descriptions across roles | 36.0% | Deduplicated before evidence scoring |
+| Inverted salary range (min > max) | 18.9% | Ignored — pure noise |
+| Skill duration exceeds total YOE | 13.4% | Capped at total experience |
+| Education–career year gap | 72.2% | Ignored — effectively decorrelated |
+| Templated boilerplate summaries | ~40% | Detected and flagged in reasoning |
+| Honeypots | 0.068% | Hard-excluded before any scoring |
+| Consulting-only careers | ~9.7% | Hard-excluded (explicit JD disqualifier) |
+
+---
+
+## Setup & Usage
+
+### Prerequisites
 
 ```bash
-# 1. Clone and setup
-git clone https://github.com/<your-org>/redrob-ranker.git
-cd redrob-ranker
-pip install -r requirements.txt  # no external packages for baseline
+conda create -n redrob python=3.11 -y
+conda activate redrob
+# No pip installs needed — pure Python 3.11 standard library
+```
 
-# 2. Precompute (offline, runs once, takes ~3-5 minutes)
-python scripts/precompute.py --candidates path/to/candidates.jsonl
+### Directory structure
 
-# 3. Rank (timed step, completes in ~3 seconds)
-python scripts/rank.py --output submissions/team_xxx.csv
+```
+C:\redrob\
+├── data\
+│   └── candidates.jsonl          ← dataset goes here
+├── src\
+│   ├── company_taxonomy.py
+│   ├── jd_rubric.py
+│   ├── noise_utils.py
+│   ├── layer1_filter.py
+│   ├── layer2_scorer.py
+│   └── behavioral_signals.py
+├── scripts\
+│   ├── precompute.py
+│   └── rank.py
+├── cache\
+│   └── l2_cache.json             ← generated by precompute.py
+├── submissions\
+│   └── LeTeam.csv                ← final ranked output
+└── validate_submission.py        ← from competition bundle
+```
 
-# 4. Validate
-python validate_submission.py submissions/team_xxx.csv
+### Step 1 — Precompute (run once)
+
+```bash
+python -u scripts\precompute.py --candidates data\candidates.jsonl
+```
+
+Runs Layer 1 (filter) + Layer 2 (score) offline. Takes ~8 seconds on CPU for 100K candidates. Writes `cache\l2_cache.json`.
+
+### Step 2 — Rank (timed step)
+
+```bash
+python scripts\rank.py --output submissions\LeTeam.csv
+```
+
+Loads cache, applies dynamic twin weighting, writes top-100 CSV. Completes in ~3 seconds.
+
+### Step 3 — Validate
+
+```bash
+python validate_submission.py submissions\LeTeam.csv
+# Submission is valid.
+```
+
+### Custom cache path
+
+```bash
+python scripts\precompute.py --candidates data\candidates.jsonl --output cache\my_cache.json
+python scripts\rank.py --cache cache\my_cache.json --output submissions\LeTeam.csv
 ```
 
 ---
 
-## Repository structure
+## Runtime Performance
+
+| Step | Time | Constraint |
+|---|---|---|
+| Layer 1 — full-pool filter | 4.6s | none |
+| Layer 2 — structured scoring (7,751 candidates) | 3.5s | none |
+| Layer 3 — timed ranker | 3.28s | ≤5 min / 16GB / CPU-only |
+| **Total end-to-end** | **~11s** | |
+
+Peak memory well under 1GB. Zero external dependencies.
+
+---
+
+## Repository Structure
 
 ```
 redrob-ranker/
 ├── src/
-│   ├── company_taxonomy.py     # Exhaustive 63-company 5-tier lookup
-│   ├── jd_rubric.py            # JD rubric: must-haves, disqualifiers, title taxonomy
-│   ├── noise_utils.py          # Honeypot detection, description dedup, sentinel handling
-│   ├── layer1_filter.py        # Fast full-pool filter
-│   ├── layer2_scorer.py        # Structured 5-dimension deep scorer
-│   └── behavioral_signals.py  # 23 redrob_signals → 0-1 behavioral score
+│   ├── company_taxonomy.py     5-tier company lookup + industry bonus for fictional companies
+│   ├── jd_rubric.py            JD rubric: must-haves, recency decay, title taxonomy, assessment bonus
+│   ├── noise_utils.py          Honeypot detection, description dedup, sentinel handling
+│   ├── layer1_filter.py        Fast full-pool filter with AND-gate title+evidence logic
+│   ├── layer2_scorer.py        6-dimension structured scorer + trajectory + completeness bonus
+│   └── behavioral_signals.py  23 redrob_signals → 0–1 behavioral score
 ├── scripts/
-│   ├── precompute.py           # Offline Layer 1 + Layer 2 pipeline
-│   └── rank.py                 # Timed Layer 3 ranker (entry point)
-├── config/                     # Scoring weights and rubric config
-├── cache/                      # Precomputed artifacts (l2_cache.json)
-├── requirements.txt
+│   ├── precompute.py           Offline Layer 1 + 2 pipeline
+│   └── rank.py                 Timed Layer 3 ranker with dynamic twin weighting
+├── cache/
+│   └── l2_cache.json           Precomputed scoring artifact (commit this — enables instant re-ranking)
+├── submissions/
+│   └── LeTeam.csv              Final ranked output, validated ✓
+├── requirements.txt            No external packages for baseline
 └── README.md
 ```
 
 ---
 
-## Calibration findings (from full 100K scan)
+## Technologies
 
-| Signal | Rate | Treatment |
+**Python 3.11 standard library only.**
+`json` · `gzip` · `csv` · `pathlib` · `collections` · `datetime` · `math`
+
+No `pip install` required. The entire pipeline — streaming JSON parsing, five-dimension scoring, behavioral normalization, CSV output — runs on builtins. This makes the solution reproducible on any machine with Python 3.11 and eliminates dependency conflicts entirely.
+
+An optional `sentence-transformers` embedding pass is architecturally supported at the precompute stage (commented out in `requirements.txt` with instructions) but not required — and the CPU-only, no-network constraint on the timed step makes in-process model inference impractical anyway.
+
+---
+
+## Calibration Findings
+
+Both diagnostic scans were run against the full 100,000-candidate pool before any scoring logic was written.
+
+| Signal | Full-pool rate | Architectural impact |
 |---|---|---|
-| Salary min > max | 18.9% | Background noise — ignored |
-| Duplicate descriptions across roles | 36.0% | Dedup before scoring |
-| Skill duration > total YOE | 13.4% | Cap at YOE — don't penalize |
-| Education-career year gap | 72.2% | Effectively decorrelated — ignored |
-| Consulting-only career | ~30% | Hard disqualifier (per JD) |
-| Honeypots (two-signal union) | 0.068% | Hard excluded |
-| ML/AI-relevant title anywhere in history | 1.09% | Layer 1 inclusion gate |
-| Career-fingerprint twins | 27.3% | Behavioral signals as primary tie-breaker |
-| Strong-fit shortlist | 1.08% | Layer 2 deep-score target |
+| Career-fingerprint twins | 27.3% | Dynamic twin weighting in Layer 3 |
+| Duplicate descriptions per candidate | 36.0% | Dedup before evidence scoring |
+| Fictional company current employer | 59.7% | 5-tier taxonomy + industry fallback |
+| Consulting-only career | 9.7% | Hard disqualifier |
+| ML/AI-relevant title in history | 1.09% | Layer 1 title gate |
+| Strong-fit shortlist (title + evidence) | 7.75% | Layer 1 funnel target |
+| Honeypots detected | 68 (0.068%) | Hard-excluded, two-signal detection |
+| Distinct companies in entire pool | 63 | Exhaustive lookup table |
